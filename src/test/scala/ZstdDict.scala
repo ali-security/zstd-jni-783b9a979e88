@@ -831,6 +831,71 @@ class ZstdDictSpec extends AnyFlatSpec {
       os.get(compressed)
       assert(input.toSeq == Zstd.decompress(compressed, dict, size).toSeq)
     }
+
+    it should s"not let other threads close a ZstdDirectBufferDecompressingStream while it reads with legacy $legacy" in {
+      val compressed = Zstd.compressUsingDict(input, dict, 1)
+      val src        = ByteBuffer.allocateDirect(compressed.length)
+      src.put(compressed)
+      src.flip
+
+      val ddict = new ZstdDictDecompress(dict)
+      var calls = Vector.empty[ConcurrentCall]
+      val zis   = new ZstdDirectBufferDecompressingStreamNoFinalizer(src) {
+        override protected def refill(toRefill: ByteBuffer): ByteBuffer = {
+          // closing frees the native stream and releases the dict, it has to wait
+          // for the read in progress to return instead of pulling them from under it
+          if (calls.isEmpty) {
+            val stream = this
+            calls = calls :+ new ConcurrentCall(() => stream.close())
+          }
+          toRefill
+        }
+      }
+      zis.setDict(ddict)
+      val output = ByteBuffer.allocateDirect(input.length + 128 * 1024)
+      while (calls.isEmpty && zis.hasRemaining) {
+        zis.read(output)
+      }
+      calls.foreach(_.join())
+
+      assert(calls.size == 1)
+      assert(calls(0).stateWhileRunning == Thread.State.BLOCKED)
+      assert(calls(0).error == null)
+      // the read in progress completed before the stream got closed
+      output.flip
+      val decompressed = new Array[Byte](output.remaining)
+      output.get(decompressed)
+      assert(input.toSeq == decompressed.toSeq)
+      assert(!zis.hasRemaining)
+      intercept[IOException] {
+        zis.read(output)
+      }
+      // closing the stream released the dict
+      ddict.close
+    }
+
+    it should s"not let other threads change the dict or window of a ZstdDirectBufferDecompressingStream while it is in use with legacy $legacy" in {
+      val ddict = new ZstdDictDecompress(dict)
+      val setters: List[(String, ZstdDirectBufferDecompressingStreamNoFinalizer => Unit)] = List(
+        ("setDict(byte[])", s => { s.setDict(dict); () }),
+        ("setDict(ZstdDictDecompress)", s => { s.setDict(ddict); () }),
+        ("setLongMax", s => { s.setLongMax(27); () })
+      )
+      for ((name, setter) <- setters) {
+        val zis = new ZstdDirectBufferDecompressingStreamNoFinalizer(ByteBuffer.allocateDirect(0))
+        val other = zis.synchronized {
+          val call = new ConcurrentCall(() => setter(zis))
+          // the stream gets closed while the setter waits for the monitor
+          zis.close()
+          call
+        }
+        other.join()
+        assert(other.stateWhileRunning == Thread.State.BLOCKED, s"$name ran without holding the stream monitor")
+        assert(other.error.isInstanceOf[IOException], s"$name did not find the stream closed")
+        assert(other.error.getMessage == "Stream closed")
+      }
+      ddict.close
+    }
   }
 
   val boundsDict = input.slice(0, 16 * 1024)
