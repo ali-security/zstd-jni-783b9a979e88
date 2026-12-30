@@ -1755,4 +1755,20 @@ class ZstdSpec extends AnyFlatSpec with ScalaCheckPropertyChecks {
     }
     assert(Zstd.getFrameContentSize(compressed, 0, compressed.length, false) == 18)
   }
+
+  "ZstdInputStream" should "reject an underlying stream that reports more bytes than requested" in {
+    val compressed = Zstd.compress("over-reporting stream".getBytes(Charset.forName("UTF-8")))
+    val lying = new java.io.ByteArrayInputStream(compressed) {
+      override def read(b: Array[Byte], off: Int, len: Int): Int = {
+        super.read(b, off, len)
+        len + 1024
+      }
+    }
+    val zis = new ZstdInputStreamNoFinalizer(lying)
+    val e = intercept[IOException] {
+      zis.read(new Array[Byte](64), 0, 64)
+    }
+    assert(e.getMessage.startsWith("Underlying stream returned"))
+    zis.close()
+  }
 }
